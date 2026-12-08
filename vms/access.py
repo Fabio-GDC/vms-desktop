@@ -6,7 +6,7 @@ from datetime import timedelta
 from livekit import api
 
 
-def issue_token(identity, name, room, role, key, secret):
+def issue_token(identity, name, room, role, key, secret, ttl_seconds=7200):
     grants = api.VideoGrants(
         room_join=True,
         room=room,
@@ -19,7 +19,7 @@ def issue_token(identity, name, room, role, key, secret):
         api.AccessToken(key, secret)
         .with_identity(identity)
         .with_name(name)
-        .with_ttl(timedelta(hours=2))
+        .with_ttl(timedelta(seconds=ttl_seconds))
         .with_grants(grants)
         .to_jwt()
     )

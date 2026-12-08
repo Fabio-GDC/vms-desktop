@@ -3,16 +3,19 @@ import asyncio
 import os
 import sys
 from time import monotonic
+from urllib.parse import urlsplit
 
 from livekit import rtc
-from PySide6.QtCore import QMimeData, QRect, QSize, Qt, Signal
+from PySide6.QtCore import QMimeData, QRect, QSettings, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QDrag, QImage, QKeySequence, QPainter, QShortcut
 from PySide6.QtMultimedia import QMediaCaptureSession, QScreenCapture, QVideoSink, QWindowCapture
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel,
-    QLineEdit, QListWidget, QListWidgetItem, QMenu, QPushButton, QVBoxLayout, QWidget,
+    QLineEdit, QListWidget, QListWidgetItem, QMenu, QPushButton, QStackedWidget, QTabBar, QVBoxLayout, QWidget,
 )
 from qasync import QEventLoop
+
+from vms.pairing_ui import PairingAdmin, PairingClient, pairing_request
 
 
 class VideoTile(QWidget):
@@ -87,8 +90,9 @@ class Desktop(QWidget):
             self.action.setEnabled(True)
             self.update_controls()
 
-    async def connect_room(self, room):
-        if not self.url.text().strip() or not self.token.text().strip():
+    async def connect_room(self, room, credentials=None):
+        url, token = credentials or (self.url.text().strip(), self.token.text().strip())
+        if not url or not token:
             raise ValueError("Informe o servidor e o token de acesso.")
         self.room = room
         room.on("reconnecting", lambda: self.status.setText("Reconectando…"))
@@ -102,7 +106,7 @@ class Desktop(QWidget):
 
         self.status.setText("Conectando…")
         await asyncio.wait_for(
-            room.connect(self.url.text().strip(), self.token.text().strip(), rtc.RoomOptions(auto_subscribe=False)),
+            room.connect(url, token, rtc.RoomOptions(auto_subscribe=False)),
             timeout=15,
         )
 
@@ -145,7 +149,9 @@ class Client(Desktop):
     def __init__(self, args):
         super().__init__(args)
         self.setWindowTitle("VMS Desktop · Transmissor")
-        self.resize(720, 500)
+        self.resize(720, 560)
+        self.pairing_ui = PairingClient()
+        self.layout.addWidget(self.pairing_ui)
         row = QHBoxLayout()
         self.sources = QComboBox()
         self.refresh = QPushButton("Atualizar fontes")
@@ -192,6 +198,7 @@ class Client(Desktop):
         self.sources.setEnabled(not active)
         self.refresh.setEnabled(not active)
         self.quality.setEnabled(not active)
+        self.pairing_ui.setEnabled(not active)
         self.url.setEnabled(not active)
         self.token.setEnabled(not active)
         self.action.setText("Parar transmissão" if active else "Transmitir")
@@ -201,7 +208,13 @@ class Client(Desktop):
         if selection is None:
             raise ValueError("Selecione uma tela ou janela.")
         kind, target = selection
-        await self.connect_room(rtc.Room())
+        credentials = None
+        pairing = self.pairing_ui.pairing()
+        if pairing and not self.token.text().strip():
+            self.status.setText("Solicitando acesso…")
+            result = await pairing_request(pairing["service"], "/token", "POST", pairing["credential"])
+            credentials = (result["url"], result["token"])
+        await self.connect_room(rtc.Room(), credentials)
         self.update_controls()
         self.status.setText("Iniciando captura…")
         self.first_frame = asyncio.get_running_loop().create_future()
@@ -326,6 +339,65 @@ class ChannelTile(VideoTile):
             event.acceptProposedAction()
 
 
+def client_server_url(address):
+    address = address.strip()
+    if not address or any(char.isspace() for char in address):
+        raise ValueError("Informe o IP ou o nome DNS do servidor.")
+    explicit_url = "://" in address
+    try:
+        url = urlsplit(address if explicit_url else f"ws://{address}")
+        port = url.port
+    except ValueError as exc:
+        raise ValueError("Endereço ou porta inválida. Para IPv6, use colchetes.") from exc
+    if (url.scheme not in ("ws", "wss") or not url.hostname or port == 0
+            or url.username is not None or url.path not in ("", "/") or url.query or url.fragment):
+        raise ValueError("Use um IP, nome DNS ou endereço ws:// ou wss:// do LiveKit.")
+    host = url.hostname.rstrip(".")
+    if host in ("localhost", "0.0.0.0", "::", "::1") or host.startswith("127."):
+        raise ValueError("Use o endereço da VM acessível pelos outros computadores.")
+    port_suffix = ":7880" if not explicit_url and port is None else ""
+    return f"{url.scheme}://{url.netloc}{port_suffix}"
+
+
+class ClientConnectionPage(QWidget):
+    def __init__(self, initial_address):
+        super().__init__()
+        self.settings = QSettings("Spuzzle", "VMS Desktop")
+        self.address = QLineEdit()
+        self.address.setPlaceholderText("Ex.: 192.168.1.50 ou wss://vms.empresa.local")
+        self.link = QLineEdit()
+        self.link.setReadOnly(True)
+        self.feedback = QLabel()
+        self.feedback.setWordWrap(True)
+        self.copy_link = QPushButton("Copiar link")
+        self.copy_link.clicked.connect(self.copy_address)
+        form = QFormLayout(self)
+        form.addRow("Endereço acessível pelos clientes", self.address)
+        form.addRow("Link para o Transmissor", self.link)
+        form.addRow(self.copy_link)
+        form.addRow(self.feedback)
+        self.address.textChanged.connect(self.update_link)
+        self.address.setText(self.settings.value("client_connection/address", initial_address, type=str))
+        self.update_link()
+
+    def update_link(self):
+        try:
+            link = client_server_url(self.address.text())
+        except ValueError as exc:
+            self.link.clear()
+            self.copy_link.setEnabled(False)
+            self.feedback.setText(str(exc))
+            return
+        self.link.setText(link)
+        self.copy_link.setEnabled(True)
+        self.feedback.setText("Cole o link no campo Servidor LiveKit do Transmissor e use o token do cliente.")
+
+    def copy_address(self):
+        QApplication.clipboard().setText(self.link.text())
+        self.settings.setValue("client_connection/address", self.address.text().strip())
+        self.feedback.setText("Link copiado. Cole no campo Servidor LiveKit do Transmissor.")
+
+
 class Panel(Desktop):
     def __init__(self, args):
         super().__init__(args)
@@ -336,6 +408,24 @@ class Panel(Desktop):
         self.tiles = {}
         self.assignments = {}
         self.subscribed = set()
+        self.tabs = QTabBar()
+        self.tabs.addTab("Mosaico")
+        self.tabs.addTab("Conexão dos clientes")
+        self.tabs.addTab("Pareamento")
+        self.layout.addWidget(self.tabs)
+        pages = QStackedWidget()
+        mosaic = QWidget()
+        mosaic_layout = QVBoxLayout(mosaic)
+        mosaic_layout.setContentsMargins(0, 0, 0, 0)
+        pages.addWidget(mosaic)
+        try:
+            initial_address = client_server_url(args.url)
+        except ValueError:
+            initial_address = ""
+        pages.addWidget(ClientConnectionPage(initial_address))
+        pages.addWidget(PairingAdmin())
+        self.tabs.currentChanged.connect(pages.setCurrentIndex)
+        self.layout.addWidget(pages, 1)
         self.toolbar = QWidget()
         toolbar = QHBoxLayout(self.toolbar)
         toolbar.setContentsMargins(0, 0, 0, 0)
@@ -352,7 +442,7 @@ class Panel(Desktop):
         fullscreen.clicked.connect(self.enter_mosaic_fullscreen)
         toolbar.addWidget(fullscreen)
         toolbar.addWidget(self.action)
-        self.layout.addWidget(self.toolbar)
+        mosaic_layout.addWidget(self.toolbar)
         body = QHBoxLayout()
         self.sidebar = QWidget()
         sidebar = QVBoxLayout(self.sidebar)
@@ -370,7 +460,7 @@ class Panel(Desktop):
         self.normal_grid_spacing = self.grid.spacing()
         self.immersive = False
         body.addLayout(self.grid, 1)
-        self.layout.addLayout(body, 1)
+        mosaic_layout.addLayout(body, 1)
         self.restore_maximized = False
         self.normal_margins = self.layout.contentsMargins()
         self.exit_fullscreen = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
@@ -406,7 +496,7 @@ class Panel(Desktop):
             self.grid.itemAt(index).widget().set_immersive(enabled)
 
     def set_mosaic_controls_visible(self, visible):
-        for widget in (self.connection_form, self.status, self.toolbar, self.sidebar):
+        for widget in (self.connection_form, self.status, self.tabs, self.toolbar, self.sidebar):
             widget.setVisible(visible)
 
     def update_controls(self):
