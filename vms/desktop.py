@@ -5,17 +5,21 @@ import sys
 from time import monotonic
 from urllib.parse import urlsplit
 
+import aiohttp
 from livekit import rtc
-from PySide6.QtCore import QMimeData, QRect, QSettings, QSize, Qt, Signal
+from PySide6.QtCore import QMimeData, QRect, QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QDrag, QImage, QKeySequence, QPainter, QShortcut
 from PySide6.QtMultimedia import QMediaCaptureSession, QScreenCapture, QVideoSink, QWindowCapture
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMenu, QPushButton, QStackedWidget, QTabBar, QVBoxLayout, QWidget,
 )
-from qasync import QEventLoop
+from qasync import QEventLoop, asyncSlot
 
-from vms.pairing_ui import PairingAdmin, PairingClient, pairing_request
+from vms.mosaic_video import MosaicVideoEvent
+from vms.server_ui import ServerWindow
+from vms.tv_wall import TvScreen, TvWallSetup, wall_regions
+from vms.pairing_ui import PairingAdmin, PairingClient, pairing_request, saved_pairing
 
 
 class VideoTile(QWidget):
@@ -132,12 +136,15 @@ class Desktop(QWidget):
             self.setEnabled(False)
             self.close_task = asyncio.create_task(self.finish_close())
 
-    async def finish_close(self):
+    async def shutdown(self):
         if self.operation is not None and not self.operation.done():
             self.operation.cancel()
             await asyncio.gather(self.operation, return_exceptions=True)
+        await self.stop()
+
+    async def finish_close(self):
         try:
-            await self.stop()
+            await self.shutdown()
         finally:
             self.closed = True
             self.close()
@@ -210,7 +217,7 @@ class Client(Desktop):
         kind, target = selection
         credentials = None
         pairing = self.pairing_ui.pairing()
-        if pairing and not self.token.text().strip():
+        if pairing:
             self.status.setText("Solicitando acesso…")
             result = await pairing_request(pairing["service"], "/token", "POST", pairing["credential"])
             credentials = (result["url"], result["token"])
@@ -399,47 +406,76 @@ class ClientConnectionPage(QWidget):
 
 
 class Panel(Desktop):
-    def __init__(self, args):
+    presentation_changed = Signal(bool)
+    LAYOUTS = ((1, 1), (1, 2), (2, 2), (4, 4))
+
+    def __init__(self, args, viewer=False, embedded=False):
         super().__init__(args)
-        self.setWindowTitle("VMS Desktop · Central")
+        self.viewer = viewer
+        self.embedded = embedded
+        self.tv_windows = []
+        self.tv_channels = {}
+        self.setWindowTitle("VMS Desktop · Visualizador" if viewer else "VMS Desktop · Central")
+        self.identities = {}
+        self.saved_channels = []
+        self.mosaics = QComboBox()
+        self.reload_mosaics = QPushButton("Atualizar lista")
+        self.reload_mosaics.clicked.connect(self.fetch_mosaics)
+        if viewer:
+            self.connection_form.hide()
+
         self.resize(1080, 700)
         self.publications = {}
         self.readers = {}
         self.tiles = {}
         self.assignments = {}
         self.subscribed = set()
-        self.tabs = QTabBar()
-        self.tabs.addTab("Mosaico")
-        self.tabs.addTab("Conexão dos clientes")
-        self.tabs.addTab("Pareamento")
-        self.layout.addWidget(self.tabs)
-        pages = QStackedWidget()
-        mosaic = QWidget()
-        mosaic_layout = QVBoxLayout(mosaic)
-        mosaic_layout.setContentsMargins(0, 0, 0, 0)
-        pages.addWidget(mosaic)
-        try:
-            initial_address = client_server_url(args.url)
-        except ValueError:
-            initial_address = ""
-        pages.addWidget(ClientConnectionPage(initial_address))
-        pages.addWidget(PairingAdmin())
-        self.tabs.currentChanged.connect(pages.setCurrentIndex)
-        self.layout.addWidget(pages, 1)
+        self.tabs = None
+        mosaic_layout = self.layout
+        if not (embedded or viewer):
+            self.tabs = QTabBar()
+            self.tabs.addTab("Mosaico")
+            self.tabs.addTab("Conexão dos clientes")
+            self.tabs.addTab("Pareamento")
+            self.layout.addWidget(self.tabs)
+            pages = QStackedWidget()
+            mosaic = QWidget()
+            mosaic_layout = QVBoxLayout(mosaic)
+            mosaic_layout.setContentsMargins(0, 0, 0, 0)
+            pages.addWidget(mosaic)
+            try:
+                initial_address = client_server_url(args.url)
+            except ValueError:
+                initial_address = ""
+            pages.addWidget(ClientConnectionPage(initial_address))
+            pages.addWidget(PairingAdmin(self.mosaic_configuration))
+            self.tabs.currentChanged.connect(pages.setCurrentIndex)
+            self.layout.addWidget(pages, 1)
         self.toolbar = QWidget()
         toolbar = QHBoxLayout(self.toolbar)
         toolbar.setContentsMargins(0, 0, 0, 0)
         self.mode = QComboBox()
-        for rows, cols in ((1, 1), (1, 2), (2, 2), (4, 4)):
+        for rows, cols in self.LAYOUTS:
             self.mode.addItem(f"{rows}×{cols}", (rows, cols))
         self.mode.setCurrentIndex(2)
         self.mode.currentIndexChanged.connect(self.rebuild)
-        toolbar.addWidget(QLabel("Layout"))
-        toolbar.addWidget(self.mode)
+        if viewer:
+            toolbar.addWidget(QLabel("Mosaico"))
+            toolbar.addWidget(self.mosaics, 1)
+            toolbar.addWidget(self.reload_mosaics)
+        else:
+            toolbar.addWidget(QLabel("Layout"))
+            toolbar.addWidget(self.mode)
         toolbar.addStretch()
         fullscreen = QPushButton("Tela cheia")
         fullscreen.setToolTip("Exibir apenas o mosaico. Pressione Esc para sair.")
         fullscreen.clicked.connect(self.enter_mosaic_fullscreen)
+        video_event_button = QPushButton("Evento de vídeo")
+        video_event_button.clicked.connect(self.configure_video_event)
+        toolbar.addWidget(video_event_button)
+        tv_wall_button = QPushButton("Painel de TVs")
+        tv_wall_button.clicked.connect(self.enter_tv_wall)
+        toolbar.addWidget(tv_wall_button)
         toolbar.addWidget(fullscreen)
         toolbar.addWidget(self.action)
         mosaic_layout.addWidget(self.toolbar)
@@ -455,11 +491,16 @@ class Panel(Desktop):
         self.sources.customContextMenuRequested.connect(self.open_source_menu)
         sidebar.addWidget(self.sources)
         body.addWidget(self.sidebar)
-        self.grid = QGridLayout()
+        self.sidebar.setVisible(not viewer)
+        grid_page = QWidget()
+        self.grid = QGridLayout(grid_page)
         self.grid.setContentsMargins(0, 0, 0, 0)
         self.normal_grid_spacing = self.grid.spacing()
         self.immersive = False
-        body.addLayout(self.grid, 1)
+        self.mosaic_content = QStackedWidget()
+        self.mosaic_content.addWidget(grid_page)
+        self.video_event = None
+        body.addWidget(self.mosaic_content, 1)
         mosaic_layout.addLayout(body, 1)
         self.restore_maximized = False
         self.normal_margins = self.layout.contentsMargins()
@@ -468,24 +509,142 @@ class Panel(Desktop):
         self.exit_fullscreen.activated.connect(self.leave_mosaic_fullscreen)
         self.update_controls()
         self.rebuild()
+        if viewer:
+            QTimer.singleShot(0, self.fetch_mosaics)
+
+    def mosaic_configuration(self):
+        rows, cols = self.mode.currentData()
+        return {
+            "layout": [rows, cols],
+            "channels": [self.identities.get(self.assignments.get(index)) for index in range(rows * cols)],
+        }
+
+    async def viewer_request(self, path, method="GET"):
+        pairing = saved_pairing()
+        if not pairing:
+            raise ValueError("Pareie o Transmissor antes de abrir um mosaico.")
+        return await pairing_request(pairing["service"], path, method, pairing["credential"])
+
+    @asyncSlot()
+    async def fetch_mosaics(self):
+        self.reload_mosaics.setEnabled(False)
+        self.action.setEnabled(False)
+        try:
+            mosaics = await self.viewer_request("/mosaics")
+            current_name = self.mosaics.currentText()
+            self.mosaics.clear()
+            for mosaic in mosaics:
+                self.mosaics.addItem(mosaic["name"], mosaic)
+            index = self.mosaics.findText(current_name)
+            if index >= 0:
+                self.mosaics.setCurrentIndex(index)
+            self.status.setText("Escolha um mosaico." if mosaics else "O servidor ainda não tem mosaicos.")
+        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+            self.status.setText(f"Erro: {exc}")
+        finally:
+            self.update_controls()
+
+    def configure_video_event(self):
+        self.video_event_widget().configure()
+
+    def video_event_widget(self):
+        if self.video_event is None:
+            self.video_event = MosaicVideoEvent()
+            self.mosaic_content.addWidget(self.video_event)
+            self.video_event.playing_changed.connect(self.show_video_event)
+            self.video_event.wall_frame.connect(self.show_tv_event_frame)
+            self.video_event.failed.connect(self.status.setText)
+        return self.video_event
+
+    def show_video_event(self, playing):
+        if self.tv_windows:
+            for window in self.tv_windows:
+                window.set_event(playing)
+        else:
+            self.mosaic_content.setCurrentIndex(1 if playing else 0)
+
+    def show_tv_event_frame(self, image):
+        for window in self.tv_windows:
+            window.show_event_frame(image)
+
+    def enter_tv_wall(self):
+        if self.tv_windows:
+            return
+        rows, cols = self.mode.currentData()
+        screens = QApplication.screens()
+        if rows * cols < 2 or len(screens) < rows * cols:
+            self.status.setText("Escolha um layout com pelo menos dois canais e TVs suficientes.")
+            return
+        dialog = TvWallSetup(self, screens, rows, cols)
+        dialog.accepted.connect(lambda: self.start_tv_wall(dialog))
+        dialog.finished.connect(dialog.deleteLater)
+        QApplication.instance().screenRemoved.connect(dialog.reject)
+        dialog.open()
+
+    def start_tv_wall(self, setup):
+        screens = setup.selected_screens
+        size = screens[0].geometry().size()
+        canvas, regions = wall_regions(setup.rows, setup.columns, size.width(), size.height(),
+                                       setup.horizontal_gap.value(), setup.vertical_gap.value())
+        for screen, region in zip(screens, regions, strict=True):
+            window = TvScreen(self, screen, canvas, region)
+            window.exit_requested.connect(self.leave_tv_wall)
+            self.tv_windows.append(window)
+        self.sync_tv_channels()
+        for window in self.tv_windows:
+            window.showFullScreen()
+        QApplication.instance().screenRemoved.connect(self.tv_screen_removed)
+        event = self.video_event_widget()
+        event.set_wall_output(True)
+        event.schedule()
+
+    def tv_screen_removed(self, screen):
+        self.leave_tv_wall()
+
+    def leave_tv_wall(self):
+        if not self.tv_windows:
+            return
+        QApplication.instance().screenRemoved.disconnect(self.tv_screen_removed)
+        self.video_event.stop()
+        self.video_event.set_wall_output(False)
+        windows, self.tv_windows = self.tv_windows, []
+        self.tv_channels.clear()
+        for window in windows:
+            window.close()
+            window.deleteLater()
+        self.raise_()
+        self.activateWindow()
+
+    def sync_tv_channels(self):
+        self.tv_channels.clear()
+        for index, window in enumerate(self.tv_windows):
+            item = self.grid.itemAt(index)
+            tile = item.widget() if item else None
+            window.show_live_frame(tile.image if tile else QImage())
+            if tile:
+                self.tv_channels[tile] = window
 
     def enter_mosaic_fullscreen(self):
-        self.restore_maximized = self.isMaximized()
+        self.restore_maximized = self.window().isMaximized()
         self.set_mosaic_controls_visible(False)
         self.layout.setContentsMargins(0, 0, 0, 0)
         self.exit_fullscreen.setEnabled(True)
         self.set_immersive(True)
-        self.showFullScreen()
+        self.presentation_changed.emit(True)
+        self.window().showFullScreen()
+        self.video_event_widget().schedule()
 
     def leave_mosaic_fullscreen(self):
+        self.video_event.stop()
         self.set_immersive(False)
         self.exit_fullscreen.setEnabled(False)
         self.set_mosaic_controls_visible(True)
         self.layout.setContentsMargins(self.normal_margins)
+        self.presentation_changed.emit(False)
         if self.restore_maximized:
-            self.showMaximized()
+            self.window().showMaximized()
         else:
-            self.showNormal()
+            self.window().showNormal()
 
     def set_immersive(self, enabled):
         self.immersive = enabled
@@ -497,13 +656,19 @@ class Panel(Desktop):
 
     def set_mosaic_controls_visible(self, visible):
         for widget in (self.connection_form, self.status, self.tabs, self.toolbar, self.sidebar):
-            widget.setVisible(visible)
+            if widget is not None:
+                widget.setVisible(visible and (not self.viewer or widget in (self.status, self.toolbar)))
 
     def update_controls(self):
         active = self.room is not None
         self.url.setEnabled(not active)
         self.token.setEnabled(not active)
         self.action.setText("Desconectar" if active else "Conectar")
+        if self.viewer:
+            self.mosaics.setEnabled(not active)
+            self.reload_mosaics.setEnabled(not active)
+            self.action.setEnabled(active or self.mosaics.count() > 0)
+            self.action.setText("Fechar mosaico" if active else "Abrir mosaico")
 
     async def start(self):
         room = rtc.Room()
@@ -512,7 +677,22 @@ class Panel(Desktop):
         room.on("participant_disconnected", self.remove_participant)
         room.on("track_subscribed", self.start_reader)
         room.on("track_unsubscribed", self.stop_reader)
-        await self.connect_room(room)
+        credentials = None
+        if self.viewer:
+            mosaic = self.mosaics.currentData()
+            if mosaic is None:
+                raise ValueError("Escolha um mosaico.")
+            result = await self.viewer_request("/viewer-token", "POST")
+            credentials = (result["url"], result["token"])
+            self.saved_channels = mosaic["channels"]
+            self.mode.setCurrentIndex(self.LAYOUTS.index(tuple(mosaic["layout"])))
+        elif self.embedded and saved_pairing():
+            self.status.setText("Solicitando acesso ao mosaico…")
+            result = await self.viewer_request("/viewer-token", "POST")
+            credentials = (result["url"], result["token"])
+        await self.connect_room(room, credentials)
+        if self.viewer:
+            self.rebuild()
         for participant in room.remote_participants.values():
             for publication in participant.track_publications.values():
                 self.add_track(publication, participant)
@@ -522,9 +702,12 @@ class Panel(Desktop):
         if publication.source != rtc.TrackSource.SOURCE_SCREENSHARE or publication.sid in self.publications:
             return
         self.publications[publication.sid] = publication
+        self.identities[publication.sid] = participant.identity
         item = QListWidgetItem(participant.name or participant.identity)
         item.setData(Qt.ItemDataRole.UserRole, publication.sid)
         self.sources.addItem(item)
+        if self.viewer:
+            self.rebuild()
 
     def remove_track(self, publication, participant):
         sid = publication.sid
@@ -533,6 +716,7 @@ class Panel(Desktop):
         for channel, assigned_sid in list(self.assignments.items()):
             if assigned_sid == sid:
                 del self.assignments[channel]
+        self.identities.pop(sid, None)
         task = self.readers.get(sid)
         if task is not None:
             task.cancel()
@@ -598,13 +782,20 @@ class Panel(Desktop):
             item.data(Qt.ItemDataRole.UserRole): item.text()
             for item in (self.sources.item(i) for i in range(self.sources.count()))
         }
+        assignments = self.assignments
+        if self.viewer:
+            ids = {identity: sid for sid, identity in self.identities.items()}
+            assignments = {index: ids.get(identity) for index, identity in enumerate(self.saved_channels)}
         rows, cols = self.mode.currentData()
         for index in range(rows * cols):
             row, col = divmod(index, cols)
             tile = ChannelTile(index)
             tile.set_immersive(self.immersive)
-            tile.source_dropped.connect(self.assign_source)
-            sid = self.assignments.get(index)
+            if self.viewer:
+                tile.setAcceptDrops(False)
+            else:
+                tile.source_dropped.connect(self.assign_source)
+            sid = assignments.get(index)
             tile.caption = f"Canal {index + 1} · {names.get(sid, 'Sem tela')}"
             if sid in self.publications:
                 self.tiles[sid] = tile
@@ -618,6 +809,8 @@ class Panel(Desktop):
         for sid in wanted - self.subscribed:
             self.publications[sid].set_subscribed(True)
         self.subscribed = wanted
+        if self.tv_windows:
+            self.sync_tv_channels()
 
     def start_reader(self, track, publication, participant):
         sid = publication.sid
@@ -649,9 +842,19 @@ class Panel(Desktop):
                     image = QImage(
                         frame.data, frame.width, frame.height, frame.width * 4, QImage.Format.Format_RGBA8888
                     )
-                    tile.show_frame(image.copy())
+                    snapshot = image.copy()
+                    tile.show_frame(snapshot)
+                    tv = self.tv_channels.get(tile)
+                    if tv is not None:
+                        tv.show_live_frame(snapshot)
         finally:
             await stream.aclose()
+
+    async def shutdown(self):
+        self.leave_tv_wall()
+        if self.video_event is not None:
+            self.video_event.stop()
+        await super().shutdown()
 
     async def stop(self):
         await super().stop()
@@ -660,22 +863,83 @@ class Panel(Desktop):
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self.publications.clear()
+        self.identities.clear()
+        self.saved_channels = []
         self.assignments.clear()
         self.subscribed.clear()
         self.sources.clear()
         self.rebuild()
 
 
+class ClientWindow(QWidget):
+    def __init__(self, args):
+        super().__init__()
+        self.setWindowTitle("VMS Desktop · Cliente")
+        self.resize(1080, 700)
+        self.close_task = None
+        self.closed = False
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.tabs = QTabBar()
+        self.tabs.addTab("Transmitir")
+        self.tabs.addTab("Mosaico")
+        layout.addWidget(self.tabs)
+        pages = QStackedWidget()
+        self.transmitter = Client(args)
+        self.mosaic = Panel(argparse.Namespace(url=args.url, token=args.viewer_token), embedded=True)
+        self.transmitter.pairing_ui.pairing_changed.connect(self.update_pairing_controls)
+        pages.addWidget(self.transmitter)
+        pages.addWidget(self.mosaic)
+        self.tabs.currentChanged.connect(pages.setCurrentIndex)
+        self.mosaic.presentation_changed.connect(self.set_presentation)
+        layout.addWidget(pages, 1)
+        self.update_pairing_controls()
+
+    def update_pairing_controls(self):
+        paired = bool(self.transmitter.pairing_ui.pairing())
+        for page in (self.transmitter, self.mosaic):
+            page.connection_form.setVisible(not paired)
+
+    def set_presentation(self, active):
+        self.tabs.setVisible(not active)
+        if not active:
+            self.update_pairing_controls()
+
+    def closeEvent(self, event):
+        if self.closed:
+            event.accept()
+            return
+        event.ignore()
+        if self.close_task is None:
+            self.setEnabled(False)
+            self.close_task = asyncio.create_task(self.finish_close())
+            self.transmitter.close_task = self.close_task
+            self.mosaic.close_task = self.close_task
+
+    async def finish_close(self):
+        try:
+            await asyncio.gather(self.transmitter.shutdown(), self.mosaic.shutdown(), return_exceptions=True)
+        finally:
+            self.closed = True
+            self.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description="VMS Desktop")
-    parser.add_argument("role", choices=["client", "panel"])
+    parser.add_argument("role", choices=["client", "panel", "viewer", "server"])
     parser.add_argument("--url", default=os.getenv("VMS_URL", "ws://127.0.0.1:7880"))
     parser.add_argument("--token", default=os.getenv("VMS_TOKEN", ""))
+    parser.add_argument("--viewer-token", default=os.getenv("VMS_VIEWER_TOKEN", ""))
     args = parser.parse_args()
     app = QApplication([sys.argv[0]])
     loop = QEventLoop(app)
     asyncio.set_event_loop(loop)
-    window = Client(args) if args.role == "client" else Panel(args)
+    if args.role == "server":
+        window = ServerWindow(args.url)
+    elif args.role == "client":
+        window = ClientWindow(args)
+    else:
+        window = Panel(args, viewer=args.role == "viewer")
     window.show()
     with loop:
         loop.run_forever()

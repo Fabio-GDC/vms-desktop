@@ -1,13 +1,18 @@
 """Controles desktop para convites e dispositivos autorizados."""
+import os
 from urllib.parse import urlsplit
 
 import aiohttp
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QSettings, Qt, Signal
 from PySide6.QtWidgets import (
-    QApplication, QFormLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QApplication, QComboBox, QFormLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QPushButton, QWidget,
 )
 from qasync import asyncSlot
+
+
+def saved_pairing():
+    return QSettings("Spuzzle", "VMS Desktop").value("pairing/device", {})
 
 
 def service_url(value):
@@ -33,7 +38,7 @@ async def pairing_request(base, path, method="GET", credential="", **kwargs):
 
 
 class PairingAdmin(QWidget):
-    def __init__(self):
+    def __init__(self, mosaic_configuration=None):
         super().__init__()
         settings = QSettings("Spuzzle", "VMS Desktop")
         self.endpoint = QLineEdit(settings.value("pairing/admin_url", "http://127.0.0.1:8090", type=str))
@@ -41,14 +46,20 @@ class PairingAdmin(QWidget):
             lambda: settings.setValue("pairing/admin_url", self.endpoint.text().strip())
         )
         self.key = QLineEdit()
+        if mosaic_configuration is None:
+            self.key.setText(os.getenv("VMS_PAIRING_ADMIN", ""))
         self.key.setEchoMode(QLineEdit.EchoMode.Password)
         self.name = QLineEdit()
         self.name.setMaxLength(80)
+        self.mosaic_configuration = mosaic_configuration
         self.devices = QListWidget()
         self.feedback = QLabel()
         self.feedback.setWordWrap(True)
         self.feedback.setTextFormat(Qt.TextFormat.PlainText)
-        self.generate = QPushButton("Gerar e copiar convite")
+        self.token_type = QComboBox()
+        self.token_type.addItem("Temporário (5 minutos)", False)
+        self.token_type.addItem("Sem expiração", True)
+        self.generate = QPushButton("Gerar token")
         self.refresh = QPushButton("Atualizar computadores")
         self.revoke = QPushButton("Revogar selecionado")
         self.generate.clicked.connect(self.invite)
@@ -58,14 +69,37 @@ class PairingAdmin(QWidget):
         form.addRow("Serviço de pareamento", self.endpoint)
         form.addRow("Chave de administração", self.key)
         form.addRow("Nome do computador", self.name)
+        form.addRow("Validade do token", self.token_type)
         form.addRow(self.generate)
         form.addRow(self.refresh)
         form.addRow("Computadores autorizados", self.devices)
         form.addRow(self.revoke)
+        if mosaic_configuration is not None:
+            self.mosaic_name = QLineEdit()
+            self.mosaic_name.setMaxLength(80)
+            save = QPushButton("Salvar mosaico atual no servidor")
+            save.clicked.connect(self.save_mosaic)
+            form.addRow("Nome do mosaico", self.mosaic_name)
+            form.addRow(save)
         form.addRow(self.feedback)
 
     async def request(self, path, method="GET", **kwargs):
         return await pairing_request(self.endpoint.text(), path, method, self.key.text().strip(), **kwargs)
+
+    @asyncSlot()
+    async def save_mosaic(self):
+        name = self.mosaic_name.text().strip()
+        if not name:
+            self.feedback.setText("Informe um nome para o mosaico.")
+            return
+        self.setEnabled(False)
+        try:
+            await self.request("/mosaics", "POST", json={"name": name, **self.mosaic_configuration()})
+            self.feedback.setText(f"Mosaico {name} salvo no servidor.")
+        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+            self.feedback.setText(f"Erro: {exc}")
+        finally:
+            self.setEnabled(True)
 
     async def load_devices(self):
         self.devices.clear()
@@ -79,9 +113,14 @@ class PairingAdmin(QWidget):
         self.setEnabled(False)
         try:
             base = service_url(self.endpoint.text())
-            result = await self.request("/invites", "POST", json={"name": self.name.text()})
+            name = self.name.text().strip()
+            if not name:
+                raise ValueError("Informe um nome para o computador.")
+            permanent = self.token_type.currentData()
+            result = await self.request("/invites", "POST", json={"name": name, "permanent": permanent})
             QApplication.clipboard().setText(f"{base}#{result['code']}")
-            self.feedback.setText("Convite copiado. Ele vale por cinco minutos e pode ser usado uma vez.")
+            validity = "Sem expiração" if permanent else "Válido por cinco minutos"
+            self.feedback.setText(f"Token copiado. {validity}, para um único uso.")
         except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
             self.feedback.setText(f"Erro: {exc}")
         finally:
@@ -116,6 +155,8 @@ class PairingAdmin(QWidget):
 
 
 class PairingClient(QWidget):
+    pairing_changed = Signal()
+
     def __init__(self):
         super().__init__()
         self.settings = QSettings("Spuzzle", "VMS Desktop")
@@ -124,13 +165,13 @@ class PairingClient(QWidget):
         self.feedback = QLabel()
         self.feedback.setWordWrap(True)
         self.feedback.setTextFormat(Qt.TextFormat.PlainText)
-        self.pair = QPushButton("Parear")
+        self.pair = QPushButton("Ativar acesso")
         self.pair.clicked.connect(self.pair_device)
         self.forget = QPushButton("Esquecer pareamento")
         self.forget.clicked.connect(self.forget_device)
         form = QFormLayout(self)
         form.setContentsMargins(0, 0, 0, 0)
-        form.addRow("Convite da Central", self.invitation)
+        form.addRow("Token de conexão", self.invitation)
         form.addRow(self.pair, self.forget)
         form.addRow(self.feedback)
         self.update_status()
@@ -141,12 +182,13 @@ class PairingClient(QWidget):
     def update_status(self):
         pairing = self.pairing()
         self.forget.setEnabled(bool(pairing))
-        self.feedback.setText(f"Pareado como {pairing['name']}." if pairing else "Cole o convite para entrar sem digitar token.")
+        self.feedback.setText(f"Pareado como {pairing['name']}." if pairing else "Cole o token gerado pelo servidor para ativar este computador.")
 
     def forget_device(self):
         self.settings.remove("pairing/device")
         self.settings.sync()
         self.update_status()
+        self.pairing_changed.emit()
 
     @asyncSlot()
     async def pair_device(self):
@@ -154,13 +196,14 @@ class PairingClient(QWidget):
         try:
             base, separator, code = self.invitation.text().strip().partition("#")
             if not separator or not code:
-                raise ValueError("Cole o convite completo copiado na Central.")
+                raise ValueError("Cole o token de conexão completo gerado pelo servidor.")
             base = service_url(base)
             result = await pairing_request(base, "/pair", "POST", json={"code": code})
             self.settings.setValue("pairing/device", {"service": base, **result})
             self.settings.sync()
             self.invitation.clear()
             self.update_status()
+            self.pairing_changed.emit()
         except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
             self.feedback.setText(f"Erro: {exc}")
         finally:
