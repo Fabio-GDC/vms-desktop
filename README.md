@@ -2,6 +2,12 @@
 
 Compartilhamento voluntário de telas e janelas em rede local. O cliente Python/PySide6 reúne transmissão, montagem do mosaico, eventos de vídeo e painel de TVs. Na máquina servidora, o LiveKit recebe e encaminha as transmissões por WebRTC. A emissão de credenciais é feita separadamente da janela do cliente.
 
+## Instalador do Cliente para Windows
+
+O fluxo **Instalador Windows do Cliente**, na aba **Actions** do GitHub, gera o arquivo `VMS-Cliente-Windows-x64.exe`. Extraia o instalador do artefato da execução e abra-o no Windows. O atalho **VMS Desktop Cliente** abre as abas **Transmitir** e **Mosaico**.
+
+No acesso manual, informe o endereço do LiveKit na rede e use o token da aba desejada. Para computadores pareados, ative o acesso com o token de conexão gerado no Servidor.
+
 ## Teste no mesmo computador
 
 Requisitos: Python 3.12 e [LiveKit Server](https://docs.livekit.io/transport/self-hosting/local/). No macOS, o servidor pode ser instalado com `brew install livekit`.
