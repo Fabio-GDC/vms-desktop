@@ -2,13 +2,14 @@ import argparse
 import asyncio
 import os
 import sys
+from pathlib import Path
 from time import monotonic
 from urllib.parse import urlsplit
 
 import aiohttp
 from livekit import rtc
-from PySide6.QtCore import QMimeData, QRect, QSettings, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QDrag, QImage, QKeySequence, QPainter, QShortcut
+from PySide6.QtCore import QMimeData, QRect, QRectF, QSettings, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QDrag, QImage, QKeySequence, QPainter, QPainterPath, QPen, QRadialGradient, QShortcut
 from PySide6.QtMultimedia import QMediaCaptureSession, QScreenCapture, QVideoSink, QWindowCapture
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel,
@@ -16,10 +17,12 @@ from PySide6.QtWidgets import (
 )
 from qasync import QEventLoop, asyncSlot
 
+from vms import theme as ui
 from vms.mosaic_video import MosaicVideoEvent
 from vms.server_ui import ServerWindow
+from vms.server_runtime import ServerRuntime
 from vms.tv_wall import TvScreen, TvWallSetup, wall_regions
-from vms.pairing_ui import PairingAdmin, PairingClient, pairing_request, saved_pairing
+from vms.pairing_ui import PairingAdmin, PairingClient, device_request, saved_pairing
 
 
 class VideoTile(QWidget):
@@ -38,6 +41,12 @@ class VideoTile(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
+        immersive = not self.show_caption
+        if not immersive:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            clip = QPainterPath()
+            clip.addRoundedRect(QRectF(self.rect()), 14, 14)
+            painter.setClipPath(clip)
         painter.fillRect(self.rect(), self.background)
         if not self.image.isNull():
             size = self.image.size().scaled(self.size(), self.aspect_mode)
@@ -45,11 +54,59 @@ class VideoTile(QWidget):
             y = (self.height() - size.height()) // 2
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
             painter.drawImage(QRect(x, y, size.width(), size.height()), self.image)
-        if self.show_caption and self.caption:
-            painter.fillRect(0, self.height() - 24, self.width(), 24, QColor(17, 24, 39, 225))
-            painter.setPen(QColor("#f8fafc"))
-            caption = self.fontMetrics().elidedText(self.caption, Qt.TextElideMode.ElideRight, self.width() - 16)
-            painter.drawText(8, self.height() - 7, caption)
+        if immersive:
+            return
+        if self.image.isNull():
+            self.draw_placeholder(painter)
+        elif self.caption:
+            painter.fillRect(0, self.height() - 28, self.width(), 28, QColor(7, 13, 22, 210))
+            painter.setPen(QColor("#f0f5fe"))
+            caption = self.fontMetrics().elidedText(self.caption, Qt.TextElideMode.ElideRight, self.width() - 24)
+            painter.drawText(12, self.height() - 9, caption)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QColor("#293649"))
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 14, 14)
+
+    def draw_placeholder(self, painter):
+        w, h = self.width(), self.height()
+        center = self.rect().center()
+        if self.caption:
+            painter.setPen(QColor("#8397b2"))
+            painter.drawText(14, 23, f"Canal {self.index + 1:02d}")
+            if h > 100 and w > 115:
+                ui.icon("plus", "#6c8aab", 24).paint(painter, center.x()-12, center.y()-12, 24, 24)
+                if h > 150:
+                    painter.drawText(QRect(0, center.y()+19, w, 23), Qt.AlignmentFlag.AlignCenter, "Sem tela")
+            return
+        gradient = QRadialGradient(center, max(w, h)*.63)
+        gradient.setColorAt(0, QColor("#152c42"))
+        gradient.setColorAt(.75, QColor("#0b1422"))
+        gradient.setColorAt(1, QColor("#0b121e"))
+        painter.fillRect(self.rect(), gradient)
+        painter.setPen(QColor(116, 166, 220, 38))
+        for x in range(12, w, 22):
+            for y in range(12, h, 22):
+                painter.drawPoint(x, y)
+        if w < 240 or h < 170:
+            return
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        frame = QRectF(center.x()-57, center.y()-85, 114, 76)
+        painter.setBrush(QColor("#080e18"))
+        painter.setPen(QPen(QColor("#44657e"), 2))
+        painter.drawRoundedRect(frame, 9, 9)
+        painter.drawPixmap(frame.adjusted(24, 8, -24, -8), ui.logo(), QRectF(80, 63, 864, 775))
+        painter.drawLine(center.x(), center.y()-9, center.x(), center.y())
+        painter.drawLine(center.x()-18, center.y(), center.x()+18, center.y())
+        painter.setPen(QColor("#edf4ff"))
+        font = painter.font()
+        font.setPixelSize(17)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.drawText(QRect(0, center.y()+20, w, 24), Qt.AlignmentFlag.AlignCenter, "Prévia da transmissão")
+        painter.setFont(self.font())
+        painter.setPen(QColor("#9eafc7"))
+        painter.drawText(QRect(0, center.y()+48, w, 24), Qt.AlignmentFlag.AlignCenter,
+                         "A imagem aparecerá aqui ao transmitir.")
 
 
 class Desktop(QWidget):
@@ -59,6 +116,7 @@ class Desktop(QWidget):
         self.operation = None
         self.close_task = None
         self.closed = False
+        self.setObjectName("root")
         self.layout = QVBoxLayout(self)
         self.connection_form = QWidget()
         form = QFormLayout(self.connection_form)
@@ -69,9 +127,9 @@ class Desktop(QWidget):
         form.addRow("Servidor LiveKit", self.url)
         form.addRow("Token de acesso", self.token)
         self.layout.addWidget(self.connection_form)
-        self.status = QLabel("Desconectado")
-        self.status.setWordWrap(True)
+        self.status = ui.Message()
         self.layout.addWidget(self.status)
+        self.status.setText("Desconectado")
         self.action = QPushButton()
         self.action.clicked.connect(self.toggle)
 
@@ -153,30 +211,46 @@ class Desktop(QWidget):
 class Client(Desktop):
     FRAME_RATE = 30
 
-    def __init__(self, args):
+    def __init__(self, args, pairing):
         super().__init__(args)
-        self.setWindowTitle("VMS Desktop · Transmissor")
+        self.pairing = pairing
+        self.setWindowTitle("Infinity · Transmissor")
         self.resize(720, 560)
-        self.pairing_ui = PairingClient()
-        self.layout.addWidget(self.pairing_ui)
-        row = QHBoxLayout()
+        self.connection_form.hide()
         self.sources = QComboBox()
-        self.refresh = QPushButton("Atualizar fontes")
+        self.sources.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.sources.setMinimumContentsLength(8)
+        self.sources.currentTextChanged.connect(self.sources.setToolTip)
+        self.refresh = ui.button(QPushButton("Atualizar fontes"), "refresh", "link")
         self.refresh.clicked.connect(self.load_sources)
-        row.addWidget(QLabel("Fonte"))
-        row.addWidget(self.sources, 1)
-        row.addWidget(self.refresh)
-        self.layout.addLayout(row)
-        quality_row = QHBoxLayout()
         self.quality = QComboBox()
         self.quality.addItem("1080p · até 30 fps", (1920, 1080, 6_000_000))
         self.quality.addItem("720p · até 30 fps", (1280, 720, 3_000_000))
-        quality_row.addWidget(QLabel("Qualidade"))
-        quality_row.addWidget(self.quality, 1)
-        self.layout.addLayout(quality_row)
+        self.layout.removeWidget(self.status)
+        self.status.setText("Aguardando transmissão")
+        self.layout.addLayout(ui.row(ui.label("Compartilhar tela", "title"), None, self.status))
+        self.layout.setContentsMargins(26, 24, 26, 26)
+        self.layout.setSpacing(20)
+        body = QHBoxLayout()
+        body.setSpacing(18)
         self.preview = VideoTile()
-        self.layout.addWidget(self.preview, 1)
-        self.layout.addWidget(self.action)
+        body.addWidget(self.preview, 1)
+        controls, box = ui.panel(padding=20, spacing=12)
+        controls.setFixedWidth(314)
+        box.addLayout(ui.row(ui.glyph("tune"), ui.label("Transmissão", "section"), None))
+        box.addSpacing(8)
+        ui.field(box, "Tela ou janela", self.sources)
+        box.addWidget(self.refresh, 0, Qt.AlignmentFlag.AlignRight)
+        ui.field(box, "Qualidade", self.quality)
+        box.addSpacing(6)
+        box.addWidget(ui.rule())
+        box.addWidget(ui.label("Identificação", "field"))
+        box.addLayout(ui.row(ui.glyph("screen", ui.MINT, 18), ui.label(pairing["name"], "field", True)))
+        box.addStretch()
+        box.addWidget(ui.label("Somente a tela ou janela escolhida será compartilhada.", wrap=True))
+        box.addWidget(self.action)
+        body.addWidget(controls)
+        self.layout.addLayout(body, 1)
         self.session = QMediaCaptureSession(self)
         self.screen = QScreenCapture(self)
         self.window = QWindowCapture(self)
@@ -196,32 +270,29 @@ class Client(Desktop):
     def load_sources(self):
         self.sources.clear()
         for number, screen in enumerate(QApplication.screens(), 1):
-            self.sources.addItem(f"Tela {number} · {screen.name()}", ("screen", screen))
+            suffix = f" · {screen.name()}" if screen.name() else ""
+            self.sources.addItem(ui.icon("screen"), f"Tela {number}{suffix}", ("screen", screen))
         for window in QWindowCapture.capturableWindows():
-            self.sources.addItem(f"Janela · {window.description()}", ("window", window))
+            self.sources.addItem(ui.icon("grid"), f"Janela · {window.description()}", ("window", window))
 
     def update_controls(self):
         active = self.room is not None
         self.sources.setEnabled(not active)
         self.refresh.setEnabled(not active)
         self.quality.setEnabled(not active)
-        self.pairing_ui.setEnabled(not active)
         self.url.setEnabled(not active)
         self.token.setEnabled(not active)
         self.action.setText("Parar transmissão" if active else "Transmitir")
+        ui.button(self.action, "stop" if active else "signal", "danger" if active else "primary")
 
     async def start(self):
         selection = self.sources.currentData()
         if selection is None:
             raise ValueError("Selecione uma tela ou janela.")
         kind, target = selection
-        credentials = None
-        pairing = self.pairing_ui.pairing()
-        if pairing:
-            self.status.setText("Solicitando acesso…")
-            result = await pairing_request(pairing["service"], "/token", "POST", pairing["credential"])
-            credentials = (result["url"], result["token"])
-        await self.connect_room(rtc.Room(), credentials)
+        self.status.setText("Solicitando acesso…")
+        result = await device_request(self.pairing, "/token", "POST")
+        await self.connect_room(rtc.Room(), (result["url"], result["token"]))
         self.update_controls()
         self.status.setText("Iniciando captura…")
         self.first_frame = asyncio.get_running_loop().create_future()
@@ -409,19 +480,20 @@ class Panel(Desktop):
     presentation_changed = Signal(bool)
     LAYOUTS = ((1, 1), (1, 2), (2, 2), (4, 4))
 
-    def __init__(self, args, viewer=False, embedded=False):
+    def __init__(self, args, viewer=False, embedded=False, pairing=None):
         super().__init__(args)
         self.viewer = viewer
         self.embedded = embedded
+        self.pairing = pairing
         self.tv_windows = []
         self.tv_channels = {}
-        self.setWindowTitle("VMS Desktop · Visualizador" if viewer else "VMS Desktop · Central")
+        self.setWindowTitle("Infinity · Visualizador" if viewer else "Infinity · Central")
         self.identities = {}
         self.saved_channels = []
         self.mosaics = QComboBox()
         self.reload_mosaics = QPushButton("Atualizar lista")
         self.reload_mosaics.clicked.connect(self.fetch_mosaics)
-        if viewer:
+        if viewer or embedded:
             self.connection_form.hide()
 
         self.resize(1080, 700)
@@ -451,6 +523,8 @@ class Panel(Desktop):
             pages.addWidget(PairingAdmin(self.mosaic_configuration))
             self.tabs.currentChanged.connect(pages.setCurrentIndex)
             self.layout.addWidget(pages, 1)
+        self.layout.setContentsMargins(22, 16, 22, 22)
+        self.layout.setSpacing(14)
         self.toolbar = QWidget()
         toolbar = QHBoxLayout(self.toolbar)
         toolbar.setContentsMargins(0, 0, 0, 0)
@@ -472,29 +546,34 @@ class Panel(Desktop):
         fullscreen.clicked.connect(self.enter_mosaic_fullscreen)
         video_event_button = QPushButton("Evento de vídeo")
         video_event_button.clicked.connect(self.configure_video_event)
-        toolbar.addWidget(video_event_button)
+        toolbar.addWidget(ui.button(video_event_button, "play"))
         tv_wall_button = QPushButton("Painel de TVs")
         tv_wall_button.clicked.connect(self.enter_tv_wall)
-        toolbar.addWidget(tv_wall_button)
-        toolbar.addWidget(fullscreen)
+        toolbar.addWidget(ui.button(tv_wall_button, "grid"))
+        toolbar.addWidget(ui.button(fullscreen, "expand"))
         toolbar.addWidget(self.action)
         mosaic_layout.addWidget(self.toolbar)
         body = QHBoxLayout()
-        self.sidebar = QWidget()
-        sidebar = QVBoxLayout(self.sidebar)
-        sidebar.setContentsMargins(0, 0, 0, 0)
-        sidebar.addWidget(QLabel("Telas disponíveis"))
+        body.setSpacing(14)
+        self.sidebar, sidebar = ui.panel(padding=14)
+        sidebar.addWidget(ui.label("Telas disponíveis", "section"))
         self.sources = ScreenList()
-        self.sources.setFixedWidth(210)
+        self.sources.setFixedWidth(184)
         self.sources.setDragEnabled(True)
         self.sources.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.sources.customContextMenuRequested.connect(self.open_source_menu)
-        sidebar.addWidget(self.sources)
+        sidebar.addWidget(self.sources, 1)
+        sidebar.addWidget(ui.label("Arraste uma tela para um canal ou use o botão direito.", wrap=True))
+        if embedded:
+            self.layout.removeWidget(self.status)
+            sidebar.addWidget(ui.rule())
+            sidebar.addWidget(self.status)
         body.addWidget(self.sidebar)
         self.sidebar.setVisible(not viewer)
         grid_page = QWidget()
         self.grid = QGridLayout(grid_page)
         self.grid.setContentsMargins(0, 0, 0, 0)
+        self.grid.setSpacing(10)
         self.normal_grid_spacing = self.grid.spacing()
         self.immersive = False
         self.mosaic_content = QStackedWidget()
@@ -520,10 +599,10 @@ class Panel(Desktop):
         }
 
     async def viewer_request(self, path, method="GET"):
-        pairing = saved_pairing()
+        pairing = self.pairing if self.embedded else saved_pairing()
         if not pairing:
             raise ValueError("Pareie o Transmissor antes de abrir um mosaico.")
-        return await pairing_request(pairing["service"], path, method, pairing["credential"])
+        return await device_request(pairing, path, method)
 
     @asyncSlot()
     async def fetch_mosaics(self):
@@ -656,7 +735,7 @@ class Panel(Desktop):
 
     def set_mosaic_controls_visible(self, visible):
         for widget in (self.connection_form, self.status, self.tabs, self.toolbar, self.sidebar):
-            if widget is not None:
+            if widget is not None and not (self.embedded and widget is self.connection_form):
                 widget.setVisible(visible and (not self.viewer or widget in (self.status, self.toolbar)))
 
     def update_controls(self):
@@ -664,6 +743,7 @@ class Panel(Desktop):
         self.url.setEnabled(not active)
         self.token.setEnabled(not active)
         self.action.setText("Desconectar" if active else "Conectar")
+        ui.button(self.action, "exit" if active else "signal", "danger" if active else "primary")
         if self.viewer:
             self.mosaics.setEnabled(not active)
             self.reload_mosaics.setEnabled(not active)
@@ -686,7 +766,7 @@ class Panel(Desktop):
             credentials = (result["url"], result["token"])
             self.saved_channels = mosaic["channels"]
             self.mode.setCurrentIndex(self.LAYOUTS.index(tuple(mosaic["layout"])))
-        elif self.embedded and saved_pairing():
+        elif self.embedded:
             self.status.setText("Solicitando acesso ao mosaico…")
             result = await self.viewer_request("/viewer-token", "POST")
             credentials = (result["url"], result["token"])
@@ -703,7 +783,7 @@ class Panel(Desktop):
             return
         self.publications[publication.sid] = publication
         self.identities[publication.sid] = participant.identity
-        item = QListWidgetItem(participant.name or participant.identity)
+        item = QListWidgetItem(ui.icon("screen", ui.CYAN), participant.name or participant.identity)
         item.setData(Qt.ItemDataRole.UserRole, publication.sid)
         self.sources.addItem(item)
         if self.viewer:
@@ -871,39 +951,69 @@ class Panel(Desktop):
         self.rebuild()
 
 
-class ClientWindow(QWidget):
-    def __init__(self, args):
+class ClientLogin(PairingClient):
+    def __init__(self, args, auto=True):
         super().__init__()
-        self.setWindowTitle("VMS Desktop · Cliente")
+        self.args = args
+        self.window_client = None
+        self.authenticated.connect(self.open_client)
+        if auto and self.pairing().get("public_key"):
+            QTimer.singleShot(0, self.pair_device)
+
+    def open_client(self, pairing):
+        self.window_client = ClientWindow(self.args, pairing)
+        self.window_client.logout.connect(self.return_to_login)
+        self.window_client.show()
+        self.hide()
+
+    def return_to_login(self):
+        self.update_status()
+        self.show()
+        self.window_client.deleteLater()
+        self.window_client = None
+
+
+class ClientWindow(QWidget):
+    logout = Signal()
+
+    def __init__(self, args, pairing):
+        super().__init__()
+        self.setWindowTitle("Infinity · Cliente")
         self.resize(1080, 700)
         self.close_task = None
         self.closed = False
+        self.switching = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        self.setObjectName("root")
+        layout.setSpacing(0)
+        self.header, top = ui.panel("header", 0)
+        top.setContentsMargins(24, 12, 24, 12)
         self.tabs = QTabBar()
-        self.tabs.addTab("Transmitir")
-        self.tabs.addTab("Mosaico")
-        layout.addWidget(self.tabs)
+        self.tabs.setDrawBase(False)
+        self.tabs.setExpanding(False)
+        self.tabs.addTab(ui.icon("share", ui.CYAN), "Transmitir")
+        self.tabs.addTab(ui.icon("grid", ui.CYAN), "Mosaico")
+        self.switch = ui.button(QPushButton("Trocar servidor"), "exit")
+        self.switch.clicked.connect(self.switch_server)
+        top.addLayout(ui.row(ui.brand(), None, self.tabs, None, self.switch))
+        layout.addWidget(self.header)
         pages = QStackedWidget()
-        self.transmitter = Client(args)
-        self.mosaic = Panel(argparse.Namespace(url=args.url, token=args.viewer_token), embedded=True)
-        self.transmitter.pairing_ui.pairing_changed.connect(self.update_pairing_controls)
+        self.transmitter = Client(args, pairing)
+        self.mosaic = Panel(args, embedded=True, pairing=pairing)
         pages.addWidget(self.transmitter)
         pages.addWidget(self.mosaic)
         self.tabs.currentChanged.connect(pages.setCurrentIndex)
         self.mosaic.presentation_changed.connect(self.set_presentation)
         layout.addWidget(pages, 1)
-        self.update_pairing_controls()
 
-    def update_pairing_controls(self):
-        paired = bool(self.transmitter.pairing_ui.pairing())
-        for page in (self.transmitter, self.mosaic):
-            page.connection_form.setVisible(not paired)
+    def switch_server(self):
+        self.switching = True
+        self.close()
 
     def set_presentation(self, active):
+        self.header.setVisible(not active)
         self.tabs.setVisible(not active)
-        if not active:
-            self.update_pairing_controls()
 
     def closeEvent(self, event):
         if self.closed:
@@ -921,23 +1031,32 @@ class ClientWindow(QWidget):
             await asyncio.gather(self.transmitter.shutdown(), self.mosaic.shutdown(), return_exceptions=True)
         finally:
             self.closed = True
+            if self.switching:
+                self.logout.emit()
             self.close()
 
 
 def main():
-    parser = argparse.ArgumentParser(description="VMS Desktop")
+    parser = argparse.ArgumentParser(description="Infinity")
     parser.add_argument("role", choices=["client", "panel", "viewer", "server"])
     parser.add_argument("--url", default=os.getenv("VMS_URL", "ws://127.0.0.1:7880"))
     parser.add_argument("--token", default=os.getenv("VMS_TOKEN", ""))
     parser.add_argument("--viewer-token", default=os.getenv("VMS_VIEWER_TOKEN", ""))
+    parser.add_argument("--external", action="store_true", help="Administrar serviços iniciados separadamente")
+    parser.add_argument("--database", type=Path, help="Banco do servidor gerenciado")
     args = parser.parse_args()
     app = QApplication([sys.argv[0]])
+    ui.install(app)
     loop = QEventLoop(app)
     asyncio.set_event_loop(loop)
     if args.role == "server":
-        window = ServerWindow(args.url)
+        default = Path("pairing.sqlite3")
+        if sys.platform == "win32" and not default.exists():
+            default = Path(os.environ["LOCALAPPDATA"]) / "Spuzzle/Servidor/pairing.sqlite3"
+        runtime = None if args.external else ServerRuntime(args.database or default)
+        window = ServerWindow(args.url, runtime)
     elif args.role == "client":
-        window = ClientWindow(args)
+        window = ClientLogin(args)
     else:
         window = Panel(args, viewer=args.role == "viewer")
     window.show()

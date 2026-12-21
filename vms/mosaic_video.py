@@ -10,12 +10,14 @@ from PySide6.QtWidgets import (
     QLabel, QLineEdit, QPushButton, QSpinBox,
 )
 
+from vms import theme as ui
+
 
 class VideoEventSettings(QDialog):
     def __init__(self, parent, settings):
         super().__init__(parent)
         self.setWindowTitle("Evento de vídeo")
-        self.resize(520, 170)
+        self.resize(560, 270)
         self.enabled = QCheckBox("Reproduzir durante a tela cheia")
         self.enabled.setChecked(settings.value("enabled", False, type=bool))
         self.file = QLineEdit(settings.value("file", "", type=str))
@@ -33,10 +35,15 @@ class VideoEventSettings(QDialog):
         self.feedback.setWordWrap(True)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Save).setText("Salvar")
+        ui.button(buttons.button(QDialogButtonBox.StandardButton.Save), None, "primary")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancelar")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         form = QFormLayout(self)
+        form.setSpacing(14)
+        form.setContentsMargins(24, 22, 24, 22)
+        form.addRow(ui.row(ui.glyph("play"), ui.label("Evento de vídeo", "section"), None))
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         form.addRow(self.enabled)
         form.addRow("Arquivo de vídeo", file_row)
         form.addRow("Intervalo entre exibições", self.interval)

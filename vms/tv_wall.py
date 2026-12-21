@@ -3,8 +3,9 @@ from PySide6.QtCore import QRect, QSettings, QTimer, Qt, Signal
 from PySide6.QtGui import QImage, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLabel, QPushButton,
-    QSpinBox, QWidget,
+    QScrollArea, QSpinBox, QWidget,
 )
+from vms import theme as ui
 
 
 def wall_regions(rows, columns, width, height, horizontal_gap, vertical_gap):
@@ -33,9 +34,22 @@ class TvWallSetup(QDialog):
         self.identify_timer.setSingleShot(True)
         self.identify_timer.timeout.connect(self.hide_identifiers)
         form = QFormLayout(self)
+        form.setContentsMargins(24, 22, 24, 22)
+        form.setSpacing(12)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        self.resize(520, 510)
         identify = QPushButton("Identificar TVs")
         identify.clicked.connect(self.identify_screens)
-        form.addRow(identify)
+        form.addRow(ui.row(ui.glyph("grid"), ui.label("Painel de TVs", "section"), None, identify))
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setMinimumHeight(155)
+        mapping = QWidget()
+        selectors = QFormLayout(mapping)
+        selectors.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        selectors.setContentsMargins(0, 0, 6, 0)
+        scroll.setWidget(mapping)
+        form.addRow(scroll)
         for channel in range(rows * columns):
             selector = QComboBox()
             for index, screen in enumerate(screens):
@@ -43,7 +57,7 @@ class TvWallSetup(QDialog):
             saved_index = selector.findData(saved[channel]) if channel < len(saved) else -1
             selector.setCurrentIndex(saved_index if saved_index >= 0 else channel)
             row, column = divmod(channel, columns)
-            form.addRow(f"Linha {row + 1}, coluna {column + 1}", selector)
+            selectors.addRow(f"Linha {row + 1}, coluna {column + 1}", selector)
             self.selectors.append(selector)
         self.horizontal_gap = self.gap_input("horizontal_gap")
         self.vertical_gap = self.gap_input("vertical_gap")
@@ -54,6 +68,8 @@ class TvWallSetup(QDialog):
         form.addRow(self.feedback)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         start = buttons.addButton("Iniciar painel", QDialogButtonBox.ButtonRole.AcceptRole)
+        ui.button(start, "play", "primary")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancelar")
         start.clicked.connect(self.accept)
         buttons.rejected.connect(self.reject)
         form.addRow(buttons)

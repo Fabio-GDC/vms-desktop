@@ -1,12 +1,14 @@
-(# VMS Desktop
+# Infinity
 
 Compartilhamento voluntário de telas e janelas em rede local. O cliente Python/PySide6 reúne transmissão, montagem do mosaico, eventos de vídeo e painel de TVs. Na máquina servidora, o LiveKit recebe e encaminha as transmissões por WebRTC. A emissão de credenciais é feita separadamente da janela do cliente.
 
 ## Instalador do Cliente para Windows
 
-O fluxo **Instalador Windows do Cliente**, na aba **Actions** do GitHub, gera o arquivo `VMS-Cliente-Windows-x64.exe`. Extraia o instalador do artefato da execução e abra-o no Windows. O atalho **VMS Desktop Cliente** abre as abas **Transmitir** e **Mosaico**.
+O fluxo **Instalador Windows do Cliente**, na aba **Actions** do GitHub, gera o arquivo `Infinity-Cliente-Windows-x64.exe`. Extraia o instalador do artefato da execução e abra-o no Windows. O atalho **Infinity Cliente** abre a tela de entrada.
 
-No acesso manual, informe o endereço do LiveKit na rede e use o token da aba desejada. Para computadores pareados, ative o acesso com o token de conexão gerado no Servidor.
+Atualize o servidor e o cliente juntos. O instalador Windows anterior precisa ser recompilado. Pareamentos sem chave no cofre do sistema exigem nova ativação.
+
+Consulte o [guia de teste em VM](VM.md) para rede interna, VPN ou internet com domínio.
 
 ## Teste no mesmo computador
 
@@ -22,44 +24,31 @@ python -m pip install -r requirements.txt
 
 No Windows, use `py -3.12 -m venv .venv` e ative com `.venv\Scripts\Activate.ps1` no PowerShell.
 
-1. Inicie o LiveKit em um terminal com `livekit-server --dev --bind 127.0.0.1`.
-2. Gere os tokens com `python -m vms.access panel central --dev` e `python -m vms.access client pc-01 --dev`.
-3. Execute `python -m vms.desktop client` para abrir uma única janela.
-4. Na aba **Mosaico**, cole o token do painel e clique em **Conectar**. Na aba **Transmitir**, cole o token do cliente, escolha uma tela ou janela e clique em **Transmitir**. Você pode passar os tokens na inicialização com `--token` e `--viewer-token`, respectivamente para transmitir e visualizar.
+1. Execute `python -m vms.desktop server` com o executável `livekit-server` no PATH. O servidor inicia os serviços. Mantenha essa janela aberta.
+2. Na aba **Rede**, escolha **Teste local**. Para mudar as portas use **Verificar portas** e **Salvar e aplicar**. O botão **Copiar URL de acesso** copia o endereço do pareamento.
+3. Em **Acesso dos clientes**, dê um nome ao computador e clique em **Criar e copiar chave**.
+4. Em outro terminal com o mesmo ambiente virtual, execute `python -m vms.desktop client`. Cole a chave completa em **Token de ativação** e clique em **Entrar**. A URL é preenchida automaticamente. Também é possível colar a URL e o token separadamente. Depois de validar o acesso, selecione uma tela ou janela e clique em **Transmitir**.
 5. Na aba **Mosaico**, selecione **1×1**, **1×2**, **2×2** ou **4×4**. Na lista **Telas disponíveis**, clique com o botão direito sobre uma fonte e escolha o canal, ou arraste a fonte para o canal desejado. Ao enviar a mesma fonte a outro canal, ela muda de posição. Ao ocupar um canal que já tem uma fonte, a nova fonte substitui a anterior. A central recebe somente as fontes dos canais visíveis. Os canais ocultos ao reduzir o layout voltam ao ampliar, enquanto as fontes continuarem disponíveis.
 6. O vídeo preenche o canal e corta as bordas quando a proporção é diferente. Clique em **Tela cheia** para ocultar os controles, as legendas e o espaço entre canais. Pressione **Esc** para voltar à janela do cliente.
 
 O macOS pode pedir permissão para gravar a tela. A lista de fontes depende do sistema operacional e do backend de captura. O transmissor usa 1080p por padrão, com até 30 quadros por segundo. Se o computador ou a rede tiver dificuldade para manter a fluidez, selecione 720p antes de iniciar a transmissão. As duas opções preservam a proporção da fonte e não ampliam imagens menores.
 
-## Teste em rede
-
-Configure o LiveKit com credenciais próprias, TLS e portas acessíveis pelos computadores da rede. Informe a URL do LiveKit em **Servidor LiveKit** nas abas que vai usar, ou passe o mesmo endereço para ambas com `--url`. No acesso manual, cada aba usa um token da sua função. Emita tokens na central com `LIVEKIT_API_KEY` e `LIVEKIT_API_SECRET` no ambiente do terminal, omitindo `--dev`. Use uma identidade diferente para cada computador e a mesma sala para quem transmite e quem visualiza. Cada token dura duas horas para novas conexões.
-
-Confira a configuração de [implantação](https://docs.livekit.io/transport/self-hosting/deployment/) e as [portas do LiveKit](https://docs.livekit.io/transport/self-hosting/ports-firewall/) antes do teste em rede.
-
-Esta base transmite vídeo ao vivo. A distribuição inicial é por código-fonte.
-
 ## Tela do servidor
 
-Em uma sessão gráfica da máquina remota, abra `python -m vms.desktop server`. A aba **Serviços** mostra o tempo de resposta do LiveKit e do pareamento e atualiza os dados a cada 15 segundos. Com a chave de administração preenchida, também mostra a sala monitorada, as sessões conectadas, as telas transmitindo e os computadores autorizados. Use **Verificar serviços** para atualizar imediatamente. A aba **Acesso dos clientes** reúne a emissão de tokens e a lista de computadores autorizados. Clique em **Atualizar computadores** e selecione um dispositivo para ver a prévia da tela que ele estiver compartilhando. A prévia recebe somente a fonte selecionada e é encerrada ao sair da aba.
+Em uma sessão gráfica da máquina remota, abra `python -m vms.desktop server`. A aba **Visão geral** mostra o tempo de resposta do LiveKit e do pareamento e atualiza os dados a cada 15 segundos. Com a chave de administração preenchida, também mostra a sala monitorada, as sessões conectadas, as telas transmitindo e os computadores autorizados. Use **Verificar serviços** para atualizar imediatamente. A aba **Acesso dos clientes** reúne a criação de chaves de ativação e a lista de computadores autorizados. Clique em **Atualizar** e selecione um dispositivo para ver a prévia da tela que ele estiver compartilhando. A prévia recebe somente a fonte selecionada e é encerrada ao sair da aba.
 
-O gerenciador é uma interface de consulta e administração. Inicie o LiveKit e o serviço de pareamento separadamente. Em uma VM sem sessão gráfica, os serviços também funcionam sem abrir o gerenciador.
+Por padrão, a janela gerencia o LiveKit, o pareamento e, em rede, o Caddy. O perfil e os dispositivos ficam em `pairing.sqlite3`. Use `--database` para escolher outro caminho. O modo `python -m vms.desktop server --external` preserva a administração de serviços gerenciados por fora. Nesse modo, aplique os arquivos exportados e reinicie os serviços separadamente.
 
-## Pareamento dos transmissores
+## Ativação por máquina
 
-Na VM que roda o LiveKit, inicie o serviço de pareamento com a mesma chave, segredo e sala do servidor de mídia. Exemplo com o LiveKit em modo de desenvolvimento, para testar no mesmo computador:
+1. O servidor copia a chave completa no formato `URL#token`. Para enviar em duas partes, use **Rede → Copiar URL de acesso** e **Acesso dos clientes → Copiar só o token**. Trate o token como segredo. A primeira ativação consome a chave, inclusive na opção **Sem expiração**. O prazo de cinco minutos se aplica somente à ativação.
+2. O cliente valida a credencial e testa a entrada no LiveKit sem assinar vídeo. Só então a tela principal é criada. Ao abrir de novo, o cliente revalida o acesso salvo. Se o vídeo estiver indisponível após ativar, tente entrar novamente sem preencher outro token. **Trocar servidor** encerra as sessões e volta à entrada.
+3. O cliente cria uma chave privada no cofre do usuário (Chaves do macOS, Gerenciador de Credenciais do Windows ou Secret Service no Linux). O serviço registra a chave pública e exige uma assinatura nova para transmitir, visualizar ou consultar mosaicos. Copiar apenas as preferências do aplicativo não transfere o acesso. O vínculo é por instalação e cofre do sistema, sem atestado de hardware. Proteja o perfil do usuário e evite clonar instalações já ativadas.
+4. **Atualizar** mostra os computadores cadastrados. Registros antigos exigem nova ativação. **Revogar selecionado** impede novos tokens. Tokens já emitidos têm prazo de dois minutos para iniciar uma conexão. Sessões iniciadas podem continuar. **Esquecer acesso** apaga a chave privada local. Para voltar, peça outra chave ao servidor.
 
-```sh
-export LIVEKIT_API_KEY=devkey LIVEKIT_API_SECRET=secret
-export VMS_PAIRING_ADMIN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
-python -m vms.pairing --livekit-url ws://127.0.0.1:7880
-```
+Uma única ativação autoriza as duas abas. Internamente o aplicativo solicita sessões distintas para que o mosaico e a transmissão funcionem ao mesmo tempo. A janela do cliente sempre exige validação. Mantenha as credenciais administrativas e de emissão somente no servidor.
 
-Abra o gerenciador gráfico em outro terminal com `python -m vms.desktop server`. Na aba **Acesso dos clientes**, informe o endereço do serviço (no teste, `http://127.0.0.1:8090`) e a chave de administração (`VMS_PAIRING_ADMIN`). Se a variável estiver definida no terminal que abre o gerenciador, o campo já vem preenchido. Dê um nome ao computador e clique em **Gerar token**. No Transmissor, cole o valor em **Token de conexão** e clique em **Ativar acesso**. Depois da ativação, **Transmitir** e **Conectar** solicitam automaticamente credenciais para as respectivas funções e usam o endereço recebido do serviço.
-
-Para usar com o Proxmox, execute o serviço na VM com `--livekit-url` apontando para a URL `wss://` acessível pelos PCs. Publique o serviço de pareamento por um proxy HTTPS com certificado confiável, encaminhando para `127.0.0.1:8090`. Use esse endereço HTTPS no Gerenciador, pois ele também vai dentro do convite. Use credenciais LiveKit próprias e mantenha a chave de administração com o operador. Mantenha o banco `pairing.sqlite3` em armazenamento persistente da VM, ou escolha o caminho com `--database`.
-
-O token de conexão pode ser **Temporário**, válido por cinco minutos, ou **Sem expiração**, válido até o primeiro uso. Ambos ativam apenas um computador. O Transmissor guarda a credencial de pareamento nas configurações locais do usuário. No Gerenciador, **Atualizar computadores** lista os dispositivos e **Revogar selecionado** bloqueia a emissão de novos tokens. Um token já emitido vale dois minutos para iniciar a conexão. Uma transmissão já iniciada pode continuar até ser encerrada. Após a ativação, as abas do cliente usam o pareamento e ocultam os campos manuais. Use **Esquecer pareamento** para voltar ao acesso manual.
+Execute `python -m unittest discover -s tests -v` para testar ativação, expiração, assinatura, revogação, persistência e validação de rede.
 
 ## Montar o mosaico no cliente
 

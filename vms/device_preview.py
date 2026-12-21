@@ -18,7 +18,7 @@ class DevicePreview(QLabel):
         self.setTextFormat(Qt.TextFormat.PlainText)
         self.setWordWrap(True)
         self.setFixedHeight(185)
-        self.setStyleSheet("background: #111827; color: #f8fafc; border-radius: 6px;")
+        self.setObjectName("preview")
 
     def select(self, identity):
         previous = self.task
